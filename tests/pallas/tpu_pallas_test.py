@@ -5156,6 +5156,72 @@ class MiscellaneousTest(ptu.PallasTPUTest):
     compiled_kernel = jax.jit(wrapper_dynamic).lower(n).compile()
     np.testing.assert_array_equal(compiled_kernel(n), n)
 
+  @parameterized.product(
+      dtype=[jnp.int8, jnp.uint8, jnp.int16, jnp.uint16],
+      shift_amount=[-1, 0, 1, 2, 5, 8, 9, 16, 17, 100],
+      shape=[(11, 200), (32, 256)],
+  )
+  def test_packed_shifts(self, dtype, shift_amount, shape):
+    if not jtu.is_libtpu_at_least('0.0.43'):
+      self.skipTest('Requires libtpu 0.0.43 or newer')
+    if shift_amount < 0 and dtype in (jnp.uint8, jnp.uint16):
+      self.skipTest(
+          'Negative shift amount for unsigned int types is undefined.'
+      )
+
+    def kernel(x_ref, shl_ref, shr_ref):
+      x = x_ref[...]
+      shl_ref[...] = x << shift_amount
+      shr_ref[...] = x >> shift_amount
+
+    rng = np.random.default_rng(1234)
+    info = jnp.iinfo(dtype)
+    inp = rng.integers(info.min, info.max, size=shape, dtype=dtype)
+
+    shl_out, shr_out = self.pallas_call(
+        kernel,
+        out_shape=(
+            jax.ShapeDtypeStruct(shape, dtype),
+            jax.ShapeDtypeStruct(shape, dtype),
+        ),
+    )(inp)
+
+    np.testing.assert_array_equal(shl_out, inp << shift_amount)
+    np.testing.assert_array_equal(shr_out, inp >> shift_amount)
+
+  # Nibble-unpack operation for 4-bit packed data.
+  @parameterized.parameters(((11, 200),), ((32, 256),))
+  def test_unpack_int4_to_int8_via_double_shift(self, out_shape):
+    if not jtu.is_libtpu_at_least('0.0.43'):
+      self.skipTest('Requires libtpu 0.0.43 or newer')
+    if not jtu.is_device_tpu_at_least(6):
+      self.skipTest(
+          'Inserts a singleton minormost dim for packed types requires TPU v6'
+          ' or newer'
+      )
+
+    def kernel(w_ref, o_ref):
+      wp = w_ref[...].astype(jnp.int8)
+      lo_signed = (wp << 4) >> 4
+      hi_signed = wp >> 4
+      o_ref[...] = jnp.stack([lo_signed, hi_signed], axis=-1).reshape(
+          o_ref.shape
+      )
+
+    rng = np.random.default_rng(1234)
+    q_ref = rng.integers(-8, 8, out_shape).astype(np.int8)
+    n = q_ref.astype(np.int32) & 0xF
+    packed_input = jnp.asarray(
+        (n[:, 0::2] | (n[:, 1::2] << 4)).astype(np.uint8)
+    )
+
+    out = self.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct(out_shape, jnp.int8),
+    )(packed_input)
+
+    np.testing.assert_array_equal(out, q_ref)
+
   @parameterized.parameters(
       (r // m, m)
       for m in (1, 2, 4, 8, 16)
