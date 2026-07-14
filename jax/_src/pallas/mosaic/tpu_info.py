@@ -59,6 +59,8 @@ class ChipVersion(ChipVersionBase, enum.Enum):
   +---------+-------------------------------+-----------+------------------+
   | 8i      | 2                             | No        | No               |
   +---------+-------------------------------+-----------+------------------+
+  | 8t      | 1                             | No        | No               |
+  +---------+-------------------------------+-----------+------------------+
   """
 
   TPU_V2 = "v2"
@@ -71,6 +73,7 @@ class ChipVersion(ChipVersionBase, enum.Enum):
   TPU_7 = "7"
   TPU_7X = "7x"
   TPU_8I = "8i"
+  TPU_8T = "8t"
 
   def __str__(self) -> str:
     return self.value
@@ -88,7 +91,12 @@ class ChipVersion(ChipVersionBase, enum.Enum):
           | ChipVersion.TPU_8I
       ):
         return 2
-      case ChipVersion.TPU_V4I | ChipVersion.TPU_V5E | ChipVersion.TPU_V6E:
+      case (
+          ChipVersion.TPU_V4I
+          | ChipVersion.TPU_V5E
+          | ChipVersion.TPU_V6E
+          | ChipVersion.TPU_8T
+      ):
         return 1
 
   @property
@@ -130,6 +138,8 @@ def chip_version_from_device_kind(device_kind: str) -> ChipVersion | None:
       return ChipVersion.TPU_7X
     case "TPU8i":
       return ChipVersion.TPU_8I
+    case "TPU8t":
+      return ChipVersion.TPU_8T
     case _:
       return None
 
