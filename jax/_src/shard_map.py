@@ -430,7 +430,7 @@ def _manual_spec(manual_axes, spec: P, mesh) -> P:
     else:
       out.append(s if s in manual_axes else None)
   _check_unreduced(SpecErrorType.input, mesh, manual_axes, spec)
-  return P(*out, unreduced=spec.unreduced, reduced=spec.reduced)
+  return spec.update(partitions=tuple(out))
 
 
 # Error checking and messages
@@ -867,7 +867,9 @@ def _shard_shaped_array(mesh: Mesh, manual_axes: frozenset, check_vma,
   vma = (_spec_to_vma(spec) if check_vma else frozenset()) | aval.mat.varying
   unreduced = aval.sharding.spec.unreduced if check_vma else frozenset()
   reduced = aval.sharding.spec.reduced if check_vma else frozenset()
-  mat = core.ManualAxisType(varying=vma, unreduced=unreduced, reduced=reduced)
+  u_kind = aval.sharding.spec.unreduced_kind if check_vma else None
+  mat = core.ManualAxisType(varying=vma, unreduced=unreduced, reduced=reduced,
+                            unreduced_kind=u_kind)
   return aval.update(shape=new_shape, sharding=new_sharding,
                      manual_axis_type=mat)
 core.shard_aval_handlers[core.ShapedArray] = _shard_shaped_array
@@ -905,8 +907,7 @@ def _unshard_shaped_array(mesh: Mesh, check_vma, spec, aval: core.ShapedArray
         name_s = name_s if isinstance(name_s, tuple) else (name_s,)
         aval_s = aval_s if isinstance(aval_s, tuple) else (aval_s,)
         out_spec.append(name_s + aval_s)
-    out_spec = PartitionSpec(*out_spec, unreduced=spec.unreduced,
-                             reduced=spec.reduced)
+    out_spec = spec.update(partitions=tuple(out_spec))
   new_mesh = (mesh.abstract_mesh if get_abstract_mesh().empty else
               get_abstract_mesh())
   new_sharding = NamedSharding(new_mesh, out_spec)
