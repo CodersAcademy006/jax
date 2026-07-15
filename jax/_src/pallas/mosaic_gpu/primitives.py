@@ -88,6 +88,22 @@ def _check_ref(
     )
 
 
+def _check_refs_dtype(
+    lhs_aval: object, lhs_name: str, rhs_aval: object, rhs_name: str
+) -> None:
+  lhs_aval_dtype = getattr(lhs_aval, "dtype", None)
+  if lhs_aval_dtype is None:
+    raise ValueError(f"Expected dtype to be present for {lhs_name}")
+  rhs_aval_dtype = getattr(rhs_aval, "dtype", None)
+  if rhs_aval_dtype is None:
+    raise ValueError(f"Expected dtype to be present for {rhs_name}")
+  if lhs_aval_dtype != rhs_aval_dtype:
+    raise ValueError(
+        f"Mismatch between '{lhs_name}' dtype ({lhs_aval_dtype}) and "
+        f"'{rhs_name}' dtype ({rhs_aval_dtype})"
+    )
+
+
 print_layout_p = jax_core.Primitive("print_layout")
 print_layout_p.multiple_results = True
 
@@ -251,6 +267,17 @@ def _copy_smem_to_gmem_lowering(
       ctx, src_aval, src, src_transform_avals, src_transforms,
       handle_transposes=handle_transposes
   )
+  try:
+    dst_aval = ctx.avals_in[1]
+    assert isinstance(dst_aval, state_types.AbstractRef)
+    _, dst_aval, _2 = lowering._handle_transforms(
+        ctx, dst_aval, dst, dst_transform_avals, dst_transforms,
+        handle_transposes=handle_transposes,
+    )
+    _check_refs_dtype(src_aval, "src", dst_aval, "dst")
+  except NotImplementedError:
+    pass
+
   copy_params = {
       **_extract_gmem_copy_params(ctx, dst_transforms, dst_transform_avals, supports_multicast=True),
       **_extract_smem_copy_params(src_aval, src_transforms),
@@ -799,6 +826,13 @@ def _copy_gmem_to_smem_lowering(
   dst, dst_ref_aval, dst_transforms = lowering._handle_transforms(
       ctx, dst_ref_aval, dst, dst_transform_avals, dst_transforms,
       handle_transposes=handle_transposes)
+  try:
+    _, src_ref_aval_2, _2 = lowering._handle_transforms(
+        ctx, src_ref_aval, src, src_transform_avals, src_transforms,
+        handle_transposes=handle_transposes)
+    _check_refs_dtype(src_ref_aval_2, "src", dst_ref_aval, "dst")
+  except NotImplementedError:
+    pass
 
   copy_params = {
       **_extract_smem_copy_params(dst_ref_aval, dst_transforms),
