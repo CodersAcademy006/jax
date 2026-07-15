@@ -31,7 +31,7 @@ import numpy as np
 jax.config.parse_flags_with_absl()
 
 
-class PallasCallRemoteDMATest(parameterized.TestCase):
+class RemoteDMATest(parameterized.TestCase):
 
   def setUp(self):
     super().setUp()
@@ -138,6 +138,72 @@ class PallasCallRemoteDMATest(parameterized.TestCase):
       expected = jnp.concatenate([x[8:], x[:8]])
     np.testing.assert_allclose(y, expected)
 
+  @parameterized.product(src_is_hbm=[False, True])
+  def test_scs_remote_dma_spmem(self, src_is_hbm):
+    """Tests SCS remote DMA to SPMEM from SPMEM or HBM."""
+    num_devices = jax.device_count()
+    sc_info = pltpu.get_tpu_info().sparse_core
+    num_cores = sc_info.num_cores
+    num_subcores = sc_info.num_subcores
+
+    s_mesh = plsc.ScalarSubcoreMesh(axis_name='core', num_cores=num_cores)
+
+    shape = (num_cores, num_subcores, sc_info.num_lanes)
+    global_shape = (num_devices, *shape)
+    x = jnp.arange(math.prod(global_shape), dtype=jnp.int32).reshape(global_shape)
+    scratch_shape = (num_cores, num_subcores, sc_info.num_lanes)
+    local_out_shape = (1, *shape)
+
+    scratch_types = dict(
+        send_sem=pltpu.SemaphoreType.DMA(()) @ s_mesh,
+        recv_sem=pltpu.SemaphoreType.DMA(()) @ s_mesh,
+        scratch_recv=pltpu.VMEM_SHARED(scratch_shape, x.dtype),
+    )
+    if not src_is_hbm:
+      scratch_types['scratch_send'] = pltpu.VMEM_SHARED(scratch_shape, x.dtype)
+
+    def scalar_subcore_fn(x_ref, out_ref, *, scratch_recv, send_sem, recv_sem, scratch_send=None):
+      my_id, axis_size = jax.lax.axis_index('x'), jax.lax.axis_size('x')
+      neighbor = jax.lax.rem(my_id + 1, axis_size)
+      if src_is_hbm:
+        src_ref = x_ref.at[0]
+      else:
+        assert scratch_send is not None
+        pltpu.async_copy(x_ref.at[0], scratch_send, send_sem).wait()
+        src_ref = scratch_send
+      pltpu.async_remote_copy(
+          src_ref, scratch_recv, send_sem, recv_sem,
+          device_id={'x': neighbor}
+      ).wait()
+      pltpu.async_copy(scratch_recv, out_ref.at[0], send_sem).wait()
+
+    device_mesh = mesh_utils.create_device_mesh((num_devices,), jax.devices()[:num_devices])
+    mesh = jax.sharding.Mesh(device_mesh, ['x'])
+
+    @functools.partial(
+        jax.shard_map,
+        mesh=mesh,
+        in_specs=jax.P('x', None, None, None),
+        out_specs=jax.P('x', None, None, None),
+        check_vma=False,
+    )
+    @jax.jit
+    def run(x):
+      x_ref = jax.new_ref(x, memory_space=pltpu.HBM)
+      return pl.kernel(
+          body=scalar_subcore_fn,
+          mesh=s_mesh,
+          out_type=jax.ShapeDtypeStruct(local_out_shape, x.dtype),
+          scratch_types=scratch_types,
+          compiler_params=pltpu.CompilerParams(
+              needs_layout_passes=False,
+          ),
+      )(x_ref)
+
+    expected = jnp.roll(x, shift=1, axis=0)
+    actual = run(x)
+    np.testing.assert_array_equal(actual, expected)
+
 
 class DistributedMpmdTest(parameterized.TestCase):
 
@@ -185,17 +251,19 @@ class DistributedMpmdTest(parameterized.TestCase):
       x_ref = jax.new_ref(x.reshape(num_cores, mesh.size, size_per_core),
                           memory_space=pltpu.HBM)
 
-      # SCS handles cross-chip transfers.
+      # SCS handles cross-chip transfers using VMEM_SHARED buffers.
+      # vmem_shd_send: source for outgoing remote DMA (read by this device's SCS)
+      # vmem_shd_recv: destination for incoming remote DMA (written by prev device)
       def go_scs(
-          recv_ref,
+          _,
           *,
-          vmem_shd,
+          vmem_shd_send,
+          vmem_shd_recv,
           tec_to_scs,
           scs_to_tec,
           barrier_scs_sem,
           barrier_tec_sem,
       ):
-        del vmem_shd  # Used only by TEC.
         _barrier(barrier_scs_sem, barrier_scs_sem, barrier_tec_sem)
 
         core_idx = jax.lax.axis_index('core')
@@ -208,28 +276,36 @@ class DistributedMpmdTest(parameterized.TestCase):
         def _(send_sem_ref, recv_sem_ref):
           my_id = jax.lax.axis_index('x')
 
+          # Pre-load first iteration's source from HBM into SPMEM.
+          pltpu.async_copy(
+              x_ref.at[core_idx, (my_id - 1) % axis_size],
+              vmem_shd_send,
+              send_sem_ref,
+          ).wait()
+
           @pl.loop(1, axis_size)
           def loop_body(i):
+            # Send from local vmem_shd_send → remote vmem_shd_recv.
+            # Simultaneously, prev device sends to our vmem_shd_recv.
+            # .wait() ensures both outgoing send and incoming recv complete.
             pltpu.async_remote_copy(
-                pl.select_ref(
-                    (i == 1).astype(jnp.uint32),
-                    recv_ref.at[core_idx, (i - 1) % 2],
-                    x_ref.at[core_idx, (my_id - i) % axis_size],
-                ),
-                recv_ref.at[core_idx, i % 2],
+                vmem_shd_send,
+                vmem_shd_recv,
                 send_sem_ref,
                 recv_sem_ref,
                 device_id={'x': (1 + my_id) % axis_size},
             ).wait()
             pl.semaphore_signal(scs_to_tec, device_id={'subcore': 0})
-            # Wait until TEC has added next iteration into recv_ref.
+            # Wait until TEC has accumulated and written back to vmem_shd_send.
             pl.semaphore_wait(tec_to_scs, value=1)
 
-      # TEC handles within-core stream-add ops.
+      # TEC handles within-core stream-add ops, accumulating in VMEM.
+      # After the loop, flushes the final result to HBM output.
       def go_tec(
-          recv_ref,
+          out_ref,
           *,
-          vmem_shd,
+          vmem_shd_send,
+          vmem_shd_recv,
           tec_to_scs,
           scs_to_tec,
           barrier_scs_sem,
@@ -256,15 +332,16 @@ class DistributedMpmdTest(parameterized.TestCase):
         def loop_body(i):
           # While waiting, DMA next iteration's shard-local value into vmem.
           pltpu.sync_copy(x_ref.at[core_idx, (my_id - i - 1) % axis_size], vmem)
-          # Block until SCS has received incoming sum part.
+          # Block until SCS has received incoming data into vmem_shd_recv.
           pl.semaphore_wait(scs_to_tec, value=1)
-          # TODO(b/514769335): Direct DMA from recv_ref to vmem once supported.
-          # Work around the halt by HBM => VMEM_SHARED; VMEM_SHARED +> VMEM
-          pltpu.sync_copy(recv_ref.at[core_idx, i % 2], vmem_shd)
-          # TODO(bchetioui): Replace this with linear stream add.
-          pltpu.sync_copy(vmem_shd.at[iota], vmem, add=True)
-          pltpu.sync_copy(vmem, recv_ref.at[core_idx, i % 2])
+          # Accumulate: vmem += vmem_shd_recv (via indexed gather-add).
+          pltpu.sync_copy(vmem_shd_recv.at[iota], vmem, add=True)
+          # Write accumulated result to vmem_shd_send for next SCS iteration.
+          pltpu.sync_copy(vmem, vmem_shd_send)
           pl.semaphore_signal(tec_to_scs)
+
+        # Flush final accumulated result to HBM output.
+        pltpu.sync_copy(vmem, out_ref.at[core_idx])
 
       scs_mesh = plsc.ScalarSubcoreMesh(axis_name='core', num_cores=num_cores)
       tec_mesh = plsc.VectorSubcoreMesh(
@@ -277,9 +354,10 @@ class DistributedMpmdTest(parameterized.TestCase):
       result = pl.kernel(
           body=[go_scs, go_tec],
           mesh=[scs_mesh, tec_mesh],
-          out_type=jax.ShapeDtypeStruct((num_cores, 2, size_per_core), x.dtype),
+          out_type=jax.ShapeDtypeStruct((num_cores, size_per_core), x.dtype),
           scratch_types=dict(
-              vmem_shd=pltpu.VMEM_SHARED((size_per_core,), x.dtype),
+              vmem_shd_send=pltpu.VMEM_SHARED((size_per_core,), x.dtype),
+              vmem_shd_recv=pltpu.VMEM_SHARED((size_per_core,), x.dtype),
               tec_to_scs=pltpu.SemaphoreType.REGULAR(()) @ scs_mesh,
               scs_to_tec=pltpu.SemaphoreType.REGULAR(()) @ tec_mesh,
               barrier_scs_sem=pltpu.SemaphoreType.REGULAR(()) @ scs_mesh,
@@ -290,9 +368,8 @@ class DistributedMpmdTest(parameterized.TestCase):
               needs_layout_passes=False,
           ),
       )()
-      # result shape: (num_cores, 2, size_per_core)
-      # Select buffer index 1 from each core, then flatten.
-      actual = result[:, 1].reshape(-1)
+      # result shape: (num_cores, size_per_core)
+      actual = result.reshape(-1)
       expected = jax.lax.psum_scatter(
           x.reshape(num_cores, mesh.size, size_per_core),
           'x',
